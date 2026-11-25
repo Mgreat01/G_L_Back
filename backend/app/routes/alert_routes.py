@@ -1,5 +1,6 @@
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, status
 from sqlalchemy.orm import Session
+from starlette.concurrency import run_in_threadpool
 
 from app.core.database import SessionLocal, get_db
 from app.core.security import get_current_user, get_user_from_token
@@ -23,6 +24,23 @@ router = APIRouter(
     prefix="/alerts",
     tags=["Alerts"]
 )
+
+
+def _load_websocket_alerts(token: str, role: str):
+    with SessionLocal() as db:
+        current_user = get_user_from_token(token, db)
+        if not current_user:
+            return None, None
+
+        if role == "admin":
+            if current_user["role"] != "admin":
+                return None, None
+            return current_user["id"], AlertService.get_active_alerts_for_admin(db)
+
+        if not has_rescuer_privileges(current_user):
+            return None, None
+        user_id = current_user["id"]
+        return user_id, AlertService.get_assigned_alerts_for_rescuer(db, user_id)
 
 
 @router.post("/", response_model=AlertResponse)
@@ -67,18 +85,15 @@ async def admin_alerts_websocket(
     websocket: WebSocket,
     token: str = Query(...)
 ):
-    db = SessionLocal()
+    user_id, initial_alerts = await run_in_threadpool(
+        _load_websocket_alerts, token, "admin"
+    )
+    if user_id is None:
+        await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
+        return
 
     try:
-        current_user = get_user_from_token(token, db)
-
-        if not current_user or current_user["role"] != "admin":
-            await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
-            return
-
         await websocket_manager.connect_admin(websocket)
-
-        initial_alerts = AlertService.get_active_alerts_for_admin(db)
         initial_sent = await websocket_manager.send_initial_alerts(
             websocket,
             initial_alerts
@@ -92,10 +107,9 @@ async def admin_alerts_websocket(
         while True:
             await websocket.receive_text()
     except (RuntimeError, WebSocketDisconnect):
-        websocket_manager.disconnect_admin(websocket)
+        pass
     finally:
         websocket_manager.disconnect_admin(websocket)
-        db.close()
 
 
 @router.websocket("/ws")
@@ -248,19 +262,15 @@ async def rescuer_alerts_websocket(
     websocket: WebSocket,
     token: str = Query(...)
 ):
-    db = SessionLocal()
+    rescuer_id, initial_alerts = await run_in_threadpool(
+        _load_websocket_alerts, token, "rescuer"
+    )
+    if rescuer_id is None:
+        await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
+        return
 
     try:
-        current_user = get_user_from_token(token, db)
-
-        if not current_user or not has_rescuer_privileges(current_user):
-            await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
-            return
-
-        rescuer_id = current_user["id"]
         await websocket_manager.connect_rescuer(rescuer_id, websocket)
-
-        initial_alerts = AlertService.get_assigned_alerts_for_rescuer(db, rescuer_id)
         initial_sent = await websocket_manager.send_initial_alerts_to_rescuer(
             websocket,
             initial_alerts
@@ -272,10 +282,9 @@ async def rescuer_alerts_websocket(
         while True:
             await websocket.receive_text()
     except (RuntimeError, WebSocketDisconnect):
-        websocket_manager.disconnect_rescuer(rescuer_id, websocket)
+        pass
     finally:
         websocket_manager.disconnect_rescuer(rescuer_id, websocket)
-        db.close()
 
 
 # Rescuer-specific routes

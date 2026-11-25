@@ -378,18 +378,6 @@ class AlertService:
             "created"
         )
 
-        notification_targets = db.execute(
-            select(User.id).where(
-                User.is_active.is_(True),
-                or_(
-                    User.role.in_(["admin", "operator"]),
-                    User.id.in_(list(recipient_ids)) if recipient_ids else False
-                )
-            )
-        ).scalars().all()
-
-
-
         alert_id = alert.id
         db.commit()
 

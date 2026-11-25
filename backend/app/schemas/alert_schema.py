@@ -151,6 +151,7 @@ class AlertResponse(BaseModel):
     assigned_at: Optional[datetime] = None
 
     resolved_at: Optional[datetime] = None
+    address: Optional[str] = None
 
     class Config:
         from_attributes = True
