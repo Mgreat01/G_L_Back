@@ -26,21 +26,27 @@ router = APIRouter(
 )
 
 
-def _load_websocket_alerts(token: str, role: str):
+def _authenticate_websocket_user(token: str, role: str):
     with SessionLocal() as db:
         current_user = get_user_from_token(token, db)
         if not current_user:
-            return None, None
+            return None
 
         if role == "admin":
             if current_user["role"] != "admin":
-                return None, None
-            return current_user["id"], AlertService.get_active_alerts_for_admin(db)
+                return None
+            return current_user["id"]
 
         if not has_rescuer_privileges(current_user):
-            return None, None
-        user_id = current_user["id"]
-        return user_id, AlertService.get_assigned_alerts_for_rescuer(db, user_id)
+            return None
+        return current_user["id"]
+
+
+def _load_initial_alerts(role: str, user_id: str):
+    with SessionLocal() as db:
+        if role == "admin":
+            return AlertService.get_active_alerts_for_admin(db)
+        return AlertService.get_assigned_alerts_for_rescuer(db, user_id)
 
 
 @router.post("/", response_model=AlertResponse)
@@ -85,8 +91,8 @@ async def admin_alerts_websocket(
     websocket: WebSocket,
     token: str = Query(...)
 ):
-    user_id, initial_alerts = await run_in_threadpool(
-        _load_websocket_alerts, token, "admin"
+    user_id = await run_in_threadpool(
+        _authenticate_websocket_user, token, "admin"
     )
     if user_id is None:
         await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
@@ -94,6 +100,7 @@ async def admin_alerts_websocket(
 
     try:
         await websocket_manager.connect_admin(websocket)
+        initial_alerts = await run_in_threadpool(_load_initial_alerts, "admin", user_id)
         initial_sent = await websocket_manager.send_initial_alerts(
             websocket,
             initial_alerts
@@ -262,8 +269,8 @@ async def rescuer_alerts_websocket(
     websocket: WebSocket,
     token: str = Query(...)
 ):
-    rescuer_id, initial_alerts = await run_in_threadpool(
-        _load_websocket_alerts, token, "rescuer"
+    rescuer_id = await run_in_threadpool(
+        _authenticate_websocket_user, token, "rescuer"
     )
     if rescuer_id is None:
         await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
@@ -271,6 +278,9 @@ async def rescuer_alerts_websocket(
 
     try:
         await websocket_manager.connect_rescuer(rescuer_id, websocket)
+        initial_alerts = await run_in_threadpool(
+            _load_initial_alerts, "rescuer", rescuer_id
+        )
         initial_sent = await websocket_manager.send_initial_alerts_to_rescuer(
             websocket,
             initial_alerts

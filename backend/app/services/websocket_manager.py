@@ -34,20 +34,32 @@ class WebSocketManager:
         self.admin_connections: list[WebSocket] = []
         self.user_connections: dict[str, list[WebSocket]] = {}
         self.rescuer_connections: dict[str, list[WebSocket]] = {}
+        self._send_locks: dict[WebSocket, asyncio.Lock] = {}
+
+    async def _send_json(self, websocket: WebSocket, message: dict):
+        lock = self._send_locks[websocket]
+        async with lock:
+            await asyncio.wait_for(
+                websocket.send_json(_json_safe(message)),
+                timeout=WEBSOCKET_SEND_TIMEOUT_SECONDS
+            )
 
     async def connect_admin(self, websocket: WebSocket):
         self.disconnect_admin(websocket)
         await websocket.accept()
         self.admin_connections.append(websocket)
+        self._send_locks[websocket] = asyncio.Lock()
 
     def disconnect_admin(self, websocket: WebSocket):
         if websocket in self.admin_connections:
             self.admin_connections.remove(websocket)
+        self._send_locks.pop(websocket, None)
 
     async def connect_user(self, user_id: str, websocket: WebSocket):
         self.disconnect_user(user_id, websocket)
         await websocket.accept()
         self.user_connections.setdefault(user_id, []).append(websocket)
+        self._send_locks[websocket] = asyncio.Lock()
 
     def disconnect_user(self, user_id: str, websocket: WebSocket):
         connections = self.user_connections.get(user_id, [])
@@ -56,11 +68,13 @@ class WebSocketManager:
 
         if not connections and user_id in self.user_connections:
             self.user_connections.pop(user_id, None)
+        self._send_locks.pop(websocket, None)
 
     async def connect_rescuer(self, rescuer_id: str, websocket: WebSocket):
         self.disconnect_rescuer(rescuer_id, websocket)
         await websocket.accept()
         self.rescuer_connections.setdefault(rescuer_id, []).append(websocket)
+        self._send_locks[websocket] = asyncio.Lock()
 
     def disconnect_rescuer(self, rescuer_id: str, websocket: WebSocket):
         connections = self.rescuer_connections.get(rescuer_id, [])
@@ -69,6 +83,7 @@ class WebSocketManager:
 
         if not connections and rescuer_id in self.rescuer_connections:
             self.rescuer_connections.pop(rescuer_id, None)
+        self._send_locks.pop(websocket, None)
 
     async def send_initial_alerts(self, websocket: WebSocket, alerts: list[dict]):
         # Une connexion WebSocket ne rejoue pas naturellement les messages rates.
@@ -101,12 +116,9 @@ class WebSocketManager:
             return False
 
         try:
-            await asyncio.wait_for(
-                websocket.send_json(_json_safe(message)),
-                timeout=WEBSOCKET_SEND_TIMEOUT_SECONDS
-            )
+            await self._send_json(websocket, message)
             return True
-        except (asyncio.TimeoutError, Exception):
+        except Exception:
             # Si l'envoi echoue, le client est considere mort et retire du pool.
             self.disconnect_admin(websocket)
             return False
@@ -117,12 +129,9 @@ class WebSocketManager:
             return False
 
         try:
-            await asyncio.wait_for(
-                websocket.send_json(_json_safe(message)),
-                timeout=WEBSOCKET_SEND_TIMEOUT_SECONDS
-            )
+            await self._send_json(websocket, message)
             return True
-        except (asyncio.TimeoutError, Exception):
+        except Exception:
             self.disconnect_user(user_id, websocket)
             return False
 
@@ -132,12 +141,9 @@ class WebSocketManager:
             return False
 
         try:
-            await asyncio.wait_for(
-                websocket.send_json(_json_safe(message)),
-                timeout=WEBSOCKET_SEND_TIMEOUT_SECONDS
-            )
+            await self._send_json(websocket, message)
             return True
-        except (asyncio.TimeoutError, Exception):
+        except Exception:
             self.disconnect_rescuer(rescuer_id, websocket)
             return False
 
@@ -157,15 +163,12 @@ class WebSocketManager:
             return False
 
         try:
-            await asyncio.wait_for(
-                websocket.send_json(_json_safe({
-                    "type": "initial_alerts",
-                    "data": alerts
-                })),
-                timeout=WEBSOCKET_SEND_TIMEOUT_SECONDS
-            )
+            await self._send_json(websocket, {
+                "type": "initial_alerts",
+                "data": alerts
+            })
             return True
-        except (asyncio.TimeoutError, Exception):
+        except Exception:
             return False
 
     async def notify_rescuer_alert_assigned(self, rescuer_id: str, alert: dict):
