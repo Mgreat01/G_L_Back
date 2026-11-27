@@ -101,6 +101,20 @@ class WebSocketDeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(max_active_sends, 1)
         self.assertEqual(websocket.send_json.await_count, 2)
 
+    async def test_failed_admin_send_closes_socket_for_reconnection(self):
+        manager = WebSocketManager()
+        websocket = MagicMock()
+        websocket.accept = AsyncMock()
+        websocket.client_state = WebSocketState.CONNECTED
+        websocket.send_json = AsyncMock(side_effect=OSError("connection lost"))
+        websocket.close = AsyncMock()
+        await manager.connect_admin(websocket)
+
+        self.assertFalse(await manager.send_to_admin(websocket, {"type": "new_alert"}))
+        self.assertNotIn(websocket, manager.admin_connections)
+        self.assertNotIn(websocket, manager._send_locks)
+        websocket.close.assert_awaited_once_with(code=1011)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -44,6 +44,16 @@ class WebSocketManager:
                 timeout=WEBSOCKET_SEND_TIMEOUT_SECONDS
             )
 
+    async def _close_failed_socket(self, websocket: WebSocket):
+        if websocket.client_state == WebSocketState.CONNECTED:
+            try:
+                await asyncio.wait_for(
+                    websocket.close(code=1011),
+                    timeout=WEBSOCKET_SEND_TIMEOUT_SECONDS
+                )
+            except Exception:
+                pass
+
     async def connect_admin(self, websocket: WebSocket):
         self.disconnect_admin(websocket)
         await websocket.accept()
@@ -121,6 +131,7 @@ class WebSocketManager:
         except Exception:
             # Si l'envoi echoue, le client est considere mort et retire du pool.
             self.disconnect_admin(websocket)
+            await self._close_failed_socket(websocket)
             return False
 
     async def send_to_user(self, user_id: str, websocket: WebSocket, message: dict):
@@ -133,6 +144,7 @@ class WebSocketManager:
             return True
         except Exception:
             self.disconnect_user(user_id, websocket)
+            await self._close_failed_socket(websocket)
             return False
 
     async def send_to_rescuer(self, rescuer_id: str, websocket: WebSocket, message: dict):
@@ -145,6 +157,7 @@ class WebSocketManager:
             return True
         except Exception:
             self.disconnect_rescuer(rescuer_id, websocket)
+            await self._close_failed_socket(websocket)
             return False
 
     async def notify_rescuer(self, rescuer_id: str, message: dict):
@@ -169,6 +182,7 @@ class WebSocketManager:
             })
             return True
         except Exception:
+            await self._close_failed_socket(websocket)
             return False
 
     async def notify_rescuer_alert_assigned(self, rescuer_id: str, alert: dict):
