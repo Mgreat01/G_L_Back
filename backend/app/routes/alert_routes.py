@@ -1,3 +1,5 @@
+import asyncio
+
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, status
 from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
@@ -25,6 +27,8 @@ router = APIRouter(
     tags=["Alerts"]
 )
 
+WEBSOCKET_AUTH_CHECK_SECONDS = 60
+
 
 def _authenticate_websocket_user(token: str, role: str):
     with SessionLocal() as db:
@@ -47,6 +51,28 @@ def _load_initial_alerts(role: str, user_id: str):
         if role == "admin":
             return AlertService.get_active_alerts_for_admin(db)
         return AlertService.get_assigned_alerts_for_rescuer(db, user_id)
+
+
+async def _receive_while_authorized(websocket: WebSocket, token: str, role: str, user_id: str):
+    loop = asyncio.get_running_loop()
+    next_check = loop.time() + WEBSOCKET_AUTH_CHECK_SECONDS
+    while True:
+        timed_out = False
+        try:
+            await asyncio.wait_for(
+                websocket.receive_text(), timeout=max(0, next_check - loop.time())
+            )
+        except asyncio.TimeoutError:
+            timed_out = True
+
+        if timed_out or loop.time() >= next_check:
+            authorized_id = await run_in_threadpool(
+                _authenticate_websocket_user, token, role
+            )
+            if authorized_id != user_id:
+                await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
+                return
+            next_check = loop.time() + WEBSOCKET_AUTH_CHECK_SECONDS
 
 
 @router.post("/", response_model=AlertResponse)
@@ -109,10 +135,7 @@ async def admin_alerts_websocket(
         if not initial_sent:
             return
 
-        # La boucle garde la connexion vivante et detecte les fermetures client.
-        # Les notifications sortantes sont envoyees par websocket_manager.
-        while True:
-            await websocket.receive_text()
+        await _receive_while_authorized(websocket, token, "admin", user_id)
     except (RuntimeError, WebSocketDisconnect):
         pass
     finally:
@@ -289,8 +312,7 @@ async def rescuer_alerts_websocket(
         if not initial_sent:
             return
 
-        while True:
-            await websocket.receive_text()
+        await _receive_while_authorized(websocket, token, "rescuer", rescuer_id)
     except (RuntimeError, WebSocketDisconnect):
         pass
     finally:

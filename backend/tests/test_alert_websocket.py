@@ -5,10 +5,11 @@ from unittest.mock import AsyncMock, MagicMock, patch
 from app.routes.alert_routes import (
     _authenticate_websocket_user,
     _load_initial_alerts,
+    _receive_while_authorized,
     admin_alerts_websocket,
 )
 from app.services.websocket_manager import WebSocketManager
-from starlette.websockets import WebSocketState
+from starlette.websockets import WebSocketDisconnect, WebSocketState
 
 
 class WebSocketAlertLoadingTests(unittest.TestCase):
@@ -51,6 +52,55 @@ class WebSocketAlertLoadingTests(unittest.TestCase):
 
 
 class WebSocketDeliveryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_expired_or_revoked_socket_is_closed(self):
+        for role in ("admin", "rescuer"):
+            with self.subTest(role=role):
+                websocket = MagicMock()
+                websocket.receive_text = AsyncMock(side_effect=asyncio.TimeoutError)
+                websocket.close = AsyncMock()
+                with patch(
+                    "app.routes.alert_routes.run_in_threadpool",
+                    new_callable=AsyncMock,
+                    return_value=None,
+                ) as authenticate:
+                    await _receive_while_authorized(websocket, "token", role, "user-1")
+
+                authenticate.assert_awaited_once_with(
+                    _authenticate_websocket_user, "token", role
+                )
+                websocket.close.assert_awaited_once_with(code=1008)
+
+    async def test_valid_socket_remains_connected_after_auth_check(self):
+        websocket = MagicMock()
+        websocket.receive_text = AsyncMock(
+            side_effect=[asyncio.TimeoutError, WebSocketDisconnect()]
+        )
+        websocket.close = AsyncMock()
+        with patch(
+            "app.routes.alert_routes.run_in_threadpool",
+            new_callable=AsyncMock,
+            return_value="admin-1",
+        ):
+            with self.assertRaises(WebSocketDisconnect):
+                await _receive_while_authorized(websocket, "token", "admin", "admin-1")
+
+        websocket.close.assert_not_awaited()
+
+    async def test_client_messages_do_not_postpone_auth_check(self):
+        websocket = MagicMock()
+        websocket.receive_text = AsyncMock(return_value="ping")
+        websocket.close = AsyncMock()
+        with patch("app.routes.alert_routes.WEBSOCKET_AUTH_CHECK_SECONDS", 0), \
+                patch(
+                    "app.routes.alert_routes.run_in_threadpool",
+                    new_callable=AsyncMock,
+                    return_value=None,
+                ) as authenticate:
+            await _receive_while_authorized(websocket, "token", "admin", "admin-1")
+
+        authenticate.assert_awaited_once()
+        websocket.close.assert_awaited_once_with(code=1008)
+
     async def test_initial_snapshot_is_loaded_after_connection(self):
         websocket = MagicMock()
         manager = MagicMock()
