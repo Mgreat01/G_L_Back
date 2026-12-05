@@ -41,15 +41,27 @@ def _authenticate_websocket_user(token: str, role: str):
                 return None
             return current_user["id"]
 
+        if role == "user":
+            if normalize_role(current_user["role"]) not in {
+                "user", "rescuer", "admin", "operator"
+            }:
+                return None
+            return current_user["id"]
+
         if not has_rescuer_privileges(current_user):
             return None
         return current_user["id"]
 
 
-def _load_initial_alerts(role: str, user_id: str):
+def _load_initial_alerts(role: str, user_id: str, token: str | None = None):
     with SessionLocal() as db:
         if role == "admin":
             return AlertService.get_active_alerts_for_admin(db)
+        if role == "user":
+            current_user = get_user_from_token(token, db)
+            if not current_user or current_user["id"] != user_id:
+                return None
+            return AlertService.get_alerts(db, current_user, limit=500)
         return AlertService.get_assigned_alerts_for_rescuer(db, user_id)
 
 
@@ -96,12 +108,21 @@ def create_alert(
         created_alert
     )
     for recipient_key in alert.recipient_keys:
+        recipient_id = str(recipient_key.recipient_user_id)
+        recipient_alert = {
+            **created_alert,
+            "recipient_keys": [{
+                "recipient_user_id": recipient_id,
+                "encrypted_key": recipient_key.encrypted_key,
+                "key_encryption_algorithm": recipient_key.key_encryption_algorithm,
+            }],
+        }
         background_tasks.add_task(
             websocket_manager.notify_user,
-            str(recipient_key.recipient_user_id),
+            recipient_id,
             {
                 "type": "new_alert",
-                "data": created_alert
+                "data": recipient_alert
             }
         )
     background_tasks.add_task(
@@ -140,6 +161,37 @@ async def admin_alerts_websocket(
         pass
     finally:
         websocket_manager.disconnect_admin(websocket)
+
+
+@router.websocket("/ws/user")
+async def user_alerts_websocket(
+    websocket: WebSocket,
+    token: str = Query(...)
+):
+    user_id = await run_in_threadpool(_authenticate_websocket_user, token, "user")
+    if user_id is None:
+        await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
+        return
+
+    try:
+        await websocket_manager.connect_user(user_id, websocket)
+        initial_alerts = await run_in_threadpool(
+            _load_initial_alerts, "user", user_id, token
+        )
+        if initial_alerts is None:
+            await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
+            return
+        initial_sent = await websocket_manager.send_to_user(
+            user_id, websocket, {"type": "initial_alerts", "data": initial_alerts}
+        )
+        if not initial_sent:
+            return
+
+        await _receive_while_authorized(websocket, token, "user", user_id)
+    except (RuntimeError, WebSocketDisconnect):
+        pass
+    finally:
+        websocket_manager.disconnect_user(user_id, websocket)
 
 
 @router.websocket("/ws")

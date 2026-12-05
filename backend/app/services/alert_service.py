@@ -427,9 +427,15 @@ class AlertService:
         statement = select(*ALERT_COLUMNS)
 
         if role == "user":
-            statement = statement.where(
-                Alert.user_id == user_id
-            )
+            statement = statement.outerjoin(
+                AlertRecipientKey,
+                AlertRecipientKey.alert_id == Alert.id
+            ).where(
+                or_(
+                    Alert.user_id == user_id,
+                    AlertRecipientKey.recipient_user_id == user_id
+                )
+            ).distinct()
         elif is_rescue_role(role):
             statement = statement.outerjoin(
                 AlertRecipientKey,
@@ -440,6 +446,8 @@ class AlertService:
                     AlertRecipientKey.recipient_user_id == user_id
                 )
             ).distinct()
+        elif role not in {"admin", "operator"}:
+            raise HTTPException(status_code=403, detail="Access denied")
 
         statement = statement.order_by(
             Alert.created_at.desc()

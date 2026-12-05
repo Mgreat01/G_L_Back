@@ -1,5 +1,6 @@
 import unittest
 import asyncio
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from app.routes.alert_routes import (
@@ -7,8 +8,12 @@ from app.routes.alert_routes import (
     _load_initial_alerts,
     _receive_while_authorized,
     admin_alerts_websocket,
+    create_alert,
+    user_alerts_websocket,
 )
 from app.services.websocket_manager import WebSocketManager
+from app.services.alert_service import AlertService
+from fastapi import BackgroundTasks, HTTPException
 from starlette.websockets import WebSocketDisconnect, WebSocketState
 
 
@@ -50,8 +55,113 @@ class WebSocketAlertLoadingTests(unittest.TestCase):
         get_alerts.assert_not_called()
         self.session_factory.return_value.__exit__.assert_called_once()
 
+    @patch("app.routes.alert_routes.AlertService.get_alerts")
+    @patch("app.routes.alert_routes.get_user_from_token")
+    def test_user_snapshot_uses_authenticated_identity(self, get_user, get_alerts):
+        current_user = {"id": "user-1", "role": "user"}
+        get_user.return_value = current_user
+        get_alerts.return_value = [{"id": "alert-1"}]
+
+        self.assertEqual(_authenticate_websocket_user("token", "user"), "user-1")
+        self.assertEqual(
+            _load_initial_alerts("user", "user-1", "token"),
+            [{"id": "alert-1"}],
+        )
+        get_alerts.assert_called_once_with(self.session, current_user, limit=500)
+
+    @patch("app.routes.alert_routes.get_user_from_token")
+    def test_unknown_role_cannot_subscribe_or_list_all_alerts(self, get_user):
+        get_user.return_value = {"id": "user-1", "role": "unknown"}
+        self.assertIsNone(_authenticate_websocket_user("token", "user"))
+        with self.assertRaises(HTTPException) as error:
+            AlertService.get_alerts(self.session, get_user.return_value)
+        self.assertEqual(error.exception.status_code, 403)
+        self.session.execute.assert_not_called()
+
 
 class WebSocketDeliveryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_created_alert_reaches_connected_admin(self):
+        manager = WebSocketManager()
+        websocket = MagicMock()
+        websocket.accept = AsyncMock()
+        websocket.client_state = WebSocketState.CONNECTED
+        websocket.send_json = AsyncMock()
+        await manager.connect_admin(websocket)
+        created = {"id": "alert-1", "severity": "high"}
+        tasks = BackgroundTasks()
+
+        with patch("app.routes.alert_routes.AlertService.create_alert", return_value=created), \
+                patch("app.routes.alert_routes.AlertService.resolve_alert_address"), \
+                patch("app.routes.alert_routes.websocket_manager", manager):
+            create_alert(SimpleNamespace(recipient_keys=[]), tasks, MagicMock(), {"id": "owner"})
+            await tasks()
+
+        websocket.send_json.assert_awaited_once_with({
+            "type": "new_alert", "data": created
+        })
+
+    async def test_creation_sends_only_recipient_key_to_each_user(self):
+        recipient_keys = [
+            SimpleNamespace(
+                recipient_user_id="user-1", encrypted_key="key-1",
+                key_encryption_algorithm="RSA-OAEP-SHA256",
+            ),
+            SimpleNamespace(
+                recipient_user_id="user-2", encrypted_key="key-2",
+                key_encryption_algorithm="RSA-OAEP-SHA256",
+            ),
+        ]
+        payload = SimpleNamespace(recipient_keys=recipient_keys)
+        created = {"id": "alert-1", "recipient_keys": []}
+        tasks = BackgroundTasks()
+        manager = MagicMock()
+        manager.notify_admins_new_alert = AsyncMock()
+        manager.notify_user = AsyncMock()
+
+        with patch("app.routes.alert_routes.AlertService.create_alert", return_value=created), \
+                patch("app.routes.alert_routes.AlertService.resolve_alert_address"), \
+                patch("app.routes.alert_routes.websocket_manager", manager):
+            self.assertIs(create_alert(payload, tasks, MagicMock(), {"id": "owner"}), created)
+            await tasks()
+
+        manager.notify_admins_new_alert.assert_awaited_once_with(created)
+        self.assertEqual(manager.notify_user.await_count, 2)
+        for call in manager.notify_user.await_args_list:
+            recipient_id, message = call.args
+            self.assertEqual(message["data"]["recipient_keys"], [{
+                "recipient_user_id": recipient_id,
+                "encrypted_key": f"key-{recipient_id[-1]}",
+                "key_encryption_algorithm": "RSA-OAEP-SHA256",
+            }])
+        self.assertEqual(created["recipient_keys"], [])
+
+    async def test_user_socket_registers_before_initial_snapshot(self):
+        websocket = MagicMock()
+        manager = MagicMock()
+        manager.connect_user = AsyncMock()
+        manager.send_to_user = AsyncMock(return_value=False)
+        calls = []
+
+        async def run_sync(function, *args):
+            if function.__name__ == "_authenticate_websocket_user":
+                return "user-1"
+            calls.append("snapshot")
+            return []
+
+        async def connect(*_args):
+            calls.append("connect")
+
+        manager.connect_user.side_effect = connect
+        with patch("app.routes.alert_routes.run_in_threadpool", side_effect=run_sync), \
+                patch("app.routes.alert_routes.websocket_manager", manager):
+            await user_alerts_websocket(websocket, "token")
+
+        self.assertEqual(calls, ["connect", "snapshot"])
+        manager.send_to_user.assert_awaited_once_with(
+            "user-1", websocket, {"type": "initial_alerts", "data": []}
+        )
+        manager.disconnect_user.assert_called_once_with("user-1", websocket)
+
     async def test_expired_or_revoked_socket_is_closed(self):
         for role in ("admin", "rescuer"):
             with self.subTest(role=role):
