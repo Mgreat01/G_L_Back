@@ -183,7 +183,11 @@ def _user_can_access_alert(current_user, alert: Alert):
     if str(alert.user_id) == user_id:
         return True
 
-    if is_rescue_role(role) and str(alert.assigned_to) == user_id:
+    if (
+        is_rescue_role(role)
+        and current_user.get("is_rescuer", False)
+        and str(alert.assigned_to) == user_id
+    ):
         return True
 
     return False
@@ -437,15 +441,19 @@ class AlertService:
                 )
             ).distinct()
         elif is_rescue_role(role):
-            statement = statement.outerjoin(
-                AlertRecipientKey,
-                AlertRecipientKey.alert_id == Alert.id
-            ).where(
-                or_(
-                    Alert.assigned_to == user_id,
-                    AlertRecipientKey.recipient_user_id == user_id
-                )
-            ).distinct()
+            if current_user.get("is_rescuer", False):
+                statement = statement.outerjoin(
+                    AlertRecipientKey,
+                    AlertRecipientKey.alert_id == Alert.id
+                ).where(
+                    or_(
+                        Alert.user_id == user_id,
+                        Alert.assigned_to == user_id,
+                        AlertRecipientKey.recipient_user_id == user_id
+                    )
+                ).distinct()
+            else:
+                statement = statement.where(Alert.user_id == user_id)
         elif role not in {"admin", "operator"}:
             raise HTTPException(status_code=403, detail="Access denied")
 
@@ -700,7 +708,18 @@ class AlertService:
             raise HTTPException(status_code=404, detail="Alert not found")
 
         if not _user_can_access_alert(current_user, alert):
-            raise HTTPException(status_code=403, detail="Access denied")
+            role = normalize_role(current_user["role"])
+            can_receive = role == "user" or (
+                is_rescue_role(role) and current_user.get("is_rescuer", False)
+            )
+            recipient_key = None
+            if can_receive:
+                recipient_key = db.query(AlertRecipientKey.id).filter(
+                    AlertRecipientKey.alert_id == alert.id,
+                    AlertRecipientKey.recipient_user_id == current_user["id"]
+                ).first()
+            if not recipient_key:
+                raise HTTPException(status_code=403, detail="Access denied")
 
         return db.query(AlertHistory).filter(
             AlertHistory.alert_id == alert_id

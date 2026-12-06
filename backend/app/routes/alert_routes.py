@@ -42,9 +42,12 @@ def _authenticate_websocket_user(token: str, role: str):
             return current_user["id"]
 
         if role == "user":
-            if normalize_role(current_user["role"]) not in {
+            current_role = normalize_role(current_user["role"])
+            if current_role not in {
                 "user", "rescuer", "admin", "operator"
             }:
+                return None
+            if is_rescue_role(current_role) and not has_rescuer_privileges(current_user):
                 return None
             return current_user["id"]
 

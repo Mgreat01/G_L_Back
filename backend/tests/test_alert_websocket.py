@@ -12,7 +12,9 @@ from app.routes.alert_routes import (
     user_alerts_websocket,
 )
 from app.services.websocket_manager import WebSocketManager
-from app.services.alert_service import AlertService
+from app.services.alert_service import AlertService, _user_can_access_alert
+from app.models.location_model import LocationUpdate
+from app.models.profile_model import Profile
 from fastapi import BackgroundTasks, HTTPException
 from starlette.websockets import WebSocketDisconnect, WebSocketState
 
@@ -77,6 +79,33 @@ class WebSocketAlertLoadingTests(unittest.TestCase):
             AlertService.get_alerts(self.session, get_user.return_value)
         self.assertEqual(error.exception.status_code, 403)
         self.session.execute.assert_not_called()
+
+    def test_disabled_rescuer_sees_only_own_alerts(self):
+        self.session.execute.return_value.all.return_value = []
+        user = {"id": "rescuer-1", "role": "rescuer", "is_rescuer": False}
+        assigned_alert = SimpleNamespace(user_id="owner", assigned_to="rescuer-1")
+
+        with patch("app.routes.alert_routes.get_user_from_token", return_value=user):
+            self.assertIsNone(_authenticate_websocket_user("token", "user"))
+        self.assertFalse(_user_can_access_alert(user, assigned_alert))
+        self.assertEqual(AlertService.get_alerts(self.session, user), [])
+        statement = str(self.session.execute.call_args.args[0])
+        self.assertIn("alerts.user_id", statement)
+        self.assertNotIn("alerts.assigned_to =", statement)
+
+    def test_recipient_can_read_alert_history(self):
+        alert = SimpleNamespace(id="alert-1", user_id="owner", assigned_to=None)
+        query = self.session.query.return_value
+        query.filter.return_value.first.side_effect = [alert, ("key-1",)]
+        query.filter.return_value.order_by.return_value.all.return_value = []
+
+        self.assertEqual(
+            AlertService.get_alert_history(
+                self.session, "alert-1", {"id": "user-1", "role": "user"}
+            ),
+            [],
+        )
+        self.assertEqual(query.filter.return_value.first.call_count, 2)
 
 
 class WebSocketDeliveryTests(unittest.IsolatedAsyncioTestCase):
