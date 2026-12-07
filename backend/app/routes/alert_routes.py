@@ -106,19 +106,26 @@ def create_alert(
 
     # Le broadcast WebSocket et le geocodage inverse partent apres la reponse :
     # la creation HTTP reste limitee au commit SQL et ne depend pas des admins connectes.
+    admin_alert = {
+        **created_alert,
+        "recipient_keys": [
+            {
+                "recipient_user_id": str(key.recipient_user_id),
+                "encrypted_key": key.encrypted_key,
+                "key_encryption_algorithm": key.key_encryption_algorithm,
+            }
+            for key in alert.recipient_keys
+        ],
+    }
     background_tasks.add_task(
         websocket_manager.notify_admins_new_alert,
-        created_alert
+        admin_alert
     )
-    for recipient_key in alert.recipient_keys:
+    for index, recipient_key in enumerate(alert.recipient_keys):
         recipient_id = str(recipient_key.recipient_user_id)
         recipient_alert = {
             **created_alert,
-            "recipient_keys": [{
-                "recipient_user_id": recipient_id,
-                "encrypted_key": recipient_key.encrypted_key,
-                "key_encryption_algorithm": recipient_key.key_encryption_algorithm,
-            }],
+            "recipient_keys": [admin_alert["recipient_keys"][index]],
         }
         background_tasks.add_task(
             websocket_manager.notify_user,

@@ -389,7 +389,10 @@ class AlertService:
             select(*ALERT_COLUMNS).where(Alert.id == alert_id)
         ).first()
 
-        return serialize_alert_row(row)
+        return serialize_alert_row(
+            row,
+            _recipient_keys_for_user(db, row.id, current_user)
+        )
 
     @staticmethod
     def resolve_alert_address(alert_id):
@@ -492,8 +495,25 @@ class AlertService:
 
         rows = db.execute(statement).all()
 
+        if not rows:
+            return []
+
+        recipient_keys_by_alert = {}
+        keys = db.execute(
+            select(AlertRecipientKey).where(
+                AlertRecipientKey.alert_id.in_([row.id for row in rows])
+            )
+        ).scalars().all()
+        for key in keys:
+            recipient_keys_by_alert.setdefault(key.alert_id, []).append(
+                serialize_recipient_key(key)
+            )
+
         return [
-            serialize_alert_row(row)
+            serialize_alert_row(
+                row,
+                recipient_keys_by_alert.get(row.id, [])
+            )
             for row in rows
         ]
 

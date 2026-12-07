@@ -2,6 +2,7 @@ import unittest
 import asyncio
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
+from uuid import uuid4
 
 from app.routes.alert_routes import (
     _authenticate_websocket_user,
@@ -15,6 +16,7 @@ from app.services.websocket_manager import WebSocketManager
 from app.services.alert_service import AlertService, _user_can_access_alert
 from app.models.location_model import LocationUpdate
 from app.models.profile_model import Profile
+from app.models.alert_model import Alert
 from fastapi import BackgroundTasks, HTTPException
 from starlette.websockets import WebSocketDisconnect, WebSocketState
 
@@ -107,6 +109,68 @@ class WebSocketAlertLoadingTests(unittest.TestCase):
         )
         self.assertEqual(query.filter.return_value.first.call_count, 2)
 
+    @patch("app.services.alert_service.serialize_alert_row")
+    def test_admin_snapshot_contains_recipient_keys(self, serialize):
+        alert_id = uuid4()
+        other_alert_id = uuid4()
+        recipient_id = uuid4()
+        row = SimpleNamespace(id=alert_id)
+        other_row = SimpleNamespace(id=other_alert_id)
+        key = SimpleNamespace(
+            alert_id=alert_id, recipient_user_id=recipient_id,
+            encrypted_key="key-1", key_encryption_algorithm="RSA-OAEP-SHA256",
+            created_at=None,
+        )
+        alerts_result = MagicMock()
+        alerts_result.all.return_value = [row, other_row]
+        keys_result = MagicMock()
+        keys_result.scalars.return_value.all.return_value = [key]
+        self.session.execute.side_effect = [alerts_result, keys_result]
+        serialize.return_value = {"id": str(alert_id)}
+
+        self.assertEqual(
+            AlertService.get_active_alerts_for_admin(self.session),
+            [serialize.return_value, serialize.return_value],
+        )
+        self.assertEqual(self.session.execute.call_count, 2)
+        self.assertEqual(serialize.call_args_list[0].args, (row, [{
+            "recipient_user_id": str(recipient_id),
+            "encrypted_key": "key-1",
+            "key_encryption_algorithm": "RSA-OAEP-SHA256",
+            "created_at": None,
+        }]))
+        self.assertEqual(serialize.call_args_list[1].args, (other_row, []))
+
+    @patch("app.services.alert_service._recipient_keys_for_user")
+    @patch("app.services.alert_service.serialize_alert_row")
+    def test_created_alert_returns_creators_recipient_key(self, serialize, get_keys):
+        alert_id = uuid4()
+        row = SimpleNamespace(id=alert_id)
+        self.session.execute.return_value.first.return_value = row
+        key = {"recipient_user_id": "owner", "encrypted_key": "key-owner"}
+        get_keys.return_value = [key]
+        serialize.return_value = {"id": str(alert_id), "recipient_keys": [key]}
+
+        def add(entity):
+            if isinstance(entity, Alert):
+                entity.id = alert_id
+
+        self.session.add.side_effect = add
+        payload = SimpleNamespace(
+            encrypted_content="encrypted", encrypted_key="encrypted-key",
+            encryption_algorithm="AES-256-GCM", encrypted_content_nonce=None,
+            encrypted_content_tag=None, key_encryption_algorithm="RSA-OAEP-SHA256",
+            latitude=48.0, longitude=2.0, severity="high", recipient_keys=[],
+        )
+        current_user = {"id": "owner", "role": "user"}
+
+        self.assertEqual(
+            AlertService.create_alert(self.session, payload, current_user),
+            serialize.return_value,
+        )
+        get_keys.assert_called_once_with(self.session, alert_id, current_user)
+        serialize.assert_called_once_with(row, [key])
+
 
 class WebSocketDeliveryTests(unittest.IsolatedAsyncioTestCase):
     async def test_created_alert_reaches_connected_admin(self):
@@ -126,7 +190,7 @@ class WebSocketDeliveryTests(unittest.IsolatedAsyncioTestCase):
             await tasks()
 
         websocket.send_json.assert_awaited_once_with({
-            "type": "new_alert", "data": created
+            "type": "new_alert", "data": {**created, "recipient_keys": []}
         })
 
     async def test_creation_sends_only_recipient_key_to_each_user(self):
@@ -153,7 +217,12 @@ class WebSocketDeliveryTests(unittest.IsolatedAsyncioTestCase):
             self.assertIs(create_alert(payload, tasks, MagicMock(), {"id": "owner"}), created)
             await tasks()
 
-        manager.notify_admins_new_alert.assert_awaited_once_with(created)
+        manager.notify_admins_new_alert.assert_awaited_once()
+        admin_alert = manager.notify_admins_new_alert.await_args.args[0]
+        self.assertEqual(
+            {key["recipient_user_id"] for key in admin_alert["recipient_keys"]},
+            {"user-1", "user-2"},
+        )
         self.assertEqual(manager.notify_user.await_count, 2)
         for call in manager.notify_user.await_args_list:
             recipient_id, message = call.args
